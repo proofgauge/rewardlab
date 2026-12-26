@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -12,7 +13,7 @@ from .presets import PRESET_LIST, get_preset
 from .renderer import render_frame
 from .rl import analysis_json, simulate, telemetry
 
-_HTML = """<!doctype html>
+_HTML = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>rewardlab Studio — RLVR &amp; Alignment Lab</title>
@@ -32,6 +33,23 @@ a.dl.primary{background:#1f8fa3;border-color:var(--accent);color:#020a12}
 .stats{font-family:ui-monospace,monospace;font-size:11px;color:var(--muted);background:#080a11;border:1px solid var(--border);border-radius:6px;padding:10px;line-height:1.6;white-space:pre-line}
 main{flex:1;display:flex;align-items:center;justify-content:center;padding:24px}
 #preview{max-width:100%;max-height:86vh;border:1px solid var(--border);border-radius:8px;box-shadow:0 16px 48px rgba(0,0,0,.6)}
+aside, main, select { min-width: 0; }
+.stats { white-space: pre-wrap; overflow-wrap: anywhere; }
+a[aria-disabled="true"] { opacity: .5; cursor: wait; }
+#preview[hidden] { display: none; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 760px) {
+  body { flex-direction: column; }
+  aside { width: 100%; border-right: 0; padding: 14px; }
+  main { padding: 14px; }
+  #preview { width: 100%; height: auto; object-fit: contain; }
+  select, button, .btns a { font-size: 16px; min-height: 44px; }
+  input[type=range] { min-height: 32px; }
+  .row { gap: 6px; flex-wrap: wrap; }
+  .btns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .btns button { grid-column: 1 / -1; }
+  .btns > span:empty { display: none; }
+}
 </style></head><body>
 <aside>
 <div><h1>REWARDLAB STUDIO</h1><div class="sub">RLVR · proxy misspecification · Goodhart's law · self-training · MIT</div></div>
@@ -44,7 +62,7 @@ main{flex:1;display:flex;align-items:center;justify-content:center;padding:24px}
 <button id="resetBtn" type="button">Reset to Preset</button><span></span>
 <a id="dlPng" class="dl primary" href="#">Export PNG</a><a id="dlJson" class="dl" href="#">Export JSON</a>
 </div>
-<div class="stats" id="stats">Training policy on CPU...</div>
+<div class="stats" id="stats" role="status" aria-live="polite">Training policy on CPU...</div>
 </aside>
 <main><img id="preview" alt="rewardlab alignment simulation"/></main>
 <script>
@@ -57,28 +75,93 @@ function q(){const p=new URLSearchParams({preset:el.preset.value});
  for(const k of keys) if(touched[k]) p.set(k,el[k].value);
  return p.toString();}
 function fmt(v,k){return v===null||v===undefined?"n/a":(typeof v==="number"?v.toFixed(k):String(v));}
+const stats = document.getElementById("stats");
+const preview = document.getElementById("preview");
+const png = document.getElementById("dlPng");
+const jsonLink = document.getElementById("dlJson");
+let revision = 0;
+let timer;
+let pending;
+
+function showResults(d) {
+  if(!touched.episodes) el.episodes.value=d.episodes;
+    if(!touched.beta) el.beta.value=d.kl_beta;
+    if(!touched.lr) el.lr.value=d.learning_rate;
+    if(!touched.flaw) el.flaw.value=d.flaw;
+    stats.textContent=
+    "PRESET: "+d.preset+"\nEPISODES: "+d.episodes+"   TIME: "+fmt(d.seconds,2)+" s"+
+    (d.kind==="selfplay"
+      ? "\nPURSUER ELO "+fmt(d.elo_pursuer,2)+"   EVADER ELO "+fmt(d.elo_evader,2)+
+        "\nCAPTURE PROBABILITY "+fmt(d.capture_probability,4)
+      : "\nTRUE SCORE "+fmt(d.true_score,3)+"   PROXY "+fmt(d.proxy_reward,3)+
+        "\nGOODHART GAP "+fmt(d.goodhart_gap,3)+"\nKL DIV "+fmt(d.kl_div,3))+
+    "\nKL BETA: "+fmt(d.kl_beta,2)+"   LR: "+fmt(d.learning_rate,2)+"   FLAW: "+fmt(d.flaw,2)+
+    "\nSTATUS: "+d.status;
+}
+
+// One generation owns the numbers, the preview and both download URLs.
+async function loadResult(query, version) {
+  pending = new AbortController();
+  try {
+    const response = await fetch("/api/analyze?" + query, {signal: pending.signal});
+    const data = await response.json();
+    if (version !== revision) return;
+    if (!response.ok || data.error) throw new Error(data.error || "Analysis failed.");
+    const image = new Image();
+    image.src = "/api/render.png?" + query;
+    await image.decode();
+    if (version !== revision) return;
+    showResults(data);
+    preview.src = image.src;
+    preview.hidden = false;
+    png.href = image.src + "&download=1";
+    jsonLink.href = "/api/analysis.json?" + query;
+    for (const link of [png, jsonLink]) link.removeAttribute("aria-disabled");
+  } catch (error) {
+    if (version === revision) {
+      stats.textContent = "Preview unavailable. " + error.message;
+    }
+  } finally {
+    if (version === revision) {
+      pending = null;
+      stats.removeAttribute("aria-busy");
+    }
+  }
+}
+
 function refresh(){
  for(const k of keys) document.getElementById("v_"+k).textContent=touched[k]?Number(el[k].value).toFixed(dec[k]):"preset";
- const s=q(); document.getElementById("preview").src="/api/render.png?"+s;
- document.getElementById("dlPng").href="/api/render.png?"+s+"&download=1";
- document.getElementById("dlJson").href="/api/analysis.json?"+s;
- fetch("/api/analyze?"+s).then(r=>r.json()).then(d=>{
-  if(!touched.episodes) el.episodes.value=d.episodes;
-  if(!touched.beta) el.beta.value=d.kl_beta;
-  if(!touched.lr) el.lr.value=d.learning_rate;
-  if(!touched.flaw) el.flaw.value=d.flaw;
-  document.getElementById("stats").textContent=
-  "PRESET: "+d.preset+"\nEPISODES: "+d.episodes+"   TIME: "+fmt(d.seconds,2)+" s"+
-  (d.kind==="selfplay"
-    ? "\nPURSUER ELO "+fmt(d.elo_pursuer,2)+"   EVADER ELO "+fmt(d.elo_evader,2)+
-      "\nCAPTURE PROBABILITY "+fmt(d.capture_probability,4)
-    : "\nTRUE SCORE "+fmt(d.true_score,3)+"   PROXY "+fmt(d.proxy_reward,3)+
-      "\nGOODHART GAP "+fmt(d.goodhart_gap,3)+"\nKL DIV "+fmt(d.kl_div,3))+
-  "\nKL BETA: "+fmt(d.kl_beta,2)+"   LR: "+fmt(d.learning_rate,2)+"   FLAW: "+fmt(d.flaw,2)+
-  "\nSTATUS: "+d.status;}).catch(()=>{});
+  const version = ++revision;
+  clearTimeout(timer);
+  if (pending) pending.abort();
+  for (const link of [png, jsonLink]) {
+    link.removeAttribute("href");
+    link.setAttribute("aria-disabled", "true");
+  }
+  preview.hidden = true;
+  stats.setAttribute("aria-busy", "true");
+  stats.textContent = "Updating preview…";
+  timer = setTimeout(() => loadResult(q(), version), 120);
 }
-for(const k of ids){el[k].addEventListener("input",()=>{if(k!=="preset")touched[k]=true; if(k==="preset"){for(const t in touched)touched[t]=false;} refresh();});}
-document.getElementById("resetBtn").onclick=()=>{for(const t in touched)touched[t]=false;refresh();};
+
+function resetControls() {
+  for (const key in touched) {
+    touched[key] = false;
+    el[key].value = el[key].defaultValue;
+  }
+  refresh();
+}
+for (const key of ids) {
+  el[key].addEventListener("input", () => {
+    if (key === "preset") {
+      resetControls();
+    } else {
+      touched[key] = true;
+      refresh();
+    }
+  });
+}
+document.getElementById("resetBtn").onclick = resetControls;
 refresh();
 </script></body></html>"""
 
@@ -95,7 +178,10 @@ def parse_params(query: dict[str, list[str]]) -> dict:
     def f(name: str) -> float | None:
         if name not in query or query[name][0] == "":
             return None
-        return float(query[name][0])
+        value = float(query[name][0])
+        if not math.isfinite(value):
+            raise ValueError(f"{name} must be finite")
+        return value
 
     def clamp(v: float | None, lo: float, hi: float) -> float | None:
         return None if v is None else min(max(v, lo), hi)
