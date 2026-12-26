@@ -62,13 +62,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command in ("simulate", "render"):
+        try:
+            p, res = simulate(args.preset, **_kw(args))
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.command == "list":
         for p in list_presets():
             print(f"{p.key:26s} | {p.kind:8s} | episodes {p.episodes:5d} | beta {p.kl_beta:4.2f} | {p.title}")
         return 0
     if args.command == "render":
-        p, res = simulate(args.preset, **_kw(args))
         img = render_frame(p, res, args.width, args.height)
         out = Path(args.output)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -76,7 +81,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Rendered PNG: {out} ({args.width}x{args.height}) {json.dumps(telemetry(p, res))}")
         return 0
     if args.command == "simulate":
-        p, res = simulate(args.preset, **_kw(args))
         text = json.dumps(analysis_json(p, res) if args.history else telemetry(p, res), indent=1)
         if args.output:
             _write(args.output, text)

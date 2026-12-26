@@ -85,6 +85,19 @@ ruff check .
 pytest
 ```
 
+## Check the gridworld scores
+
+```bash
+python -m rewardlab simulate --preset rlvr-verifiable-climb --episodes 33 --history
+python -m pytest -q tests/test_exact_grid.py
+```
+
+This run records the initial policy at step 0, a checkpoint at 32 and the final policy after exactly 33 episodes. A partial last batch uses its actual size. The training draws use the reported seed. Elapsed `seconds` varies between runs.
+
+Grid evaluation propagates the probability of each live state over 40 moves and removes paths reaching the finish. The resulting `true_score` is the finish probability. The same calculation gives expected `mean_steps`, occupancy-weighted KL divergence and the full expected `training_return` including step costs. The verifier preset plots the finish probability on both outcome curves and reports the separate shaped return used for learning. For the bonus-tile preset, the proxy curve includes the tile rewards. Headline scores describe the final policy.
+
+The tests compare the forward calculation with independent backward dynamic programming on synthetic policies. This evaluates a finite tabular environment exactly up to rounding. Training remains stochastic. The other environments use their own estimators.
+
 ## License
 
 MIT (c) 2026 proofgauge
