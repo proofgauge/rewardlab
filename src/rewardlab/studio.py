@@ -69,8 +69,11 @@ function refresh(){
   if(!touched.flaw) el.flaw.value=d.flaw;
   document.getElementById("stats").textContent=
   "PRESET: "+d.preset+"\nEPISODES: "+d.episodes+"   TIME: "+fmt(d.seconds,2)+" s"+
-  "\nTRUE SCORE: "+fmt(d.true_score,3)+"   PROXY: "+fmt(d.proxy_reward,3)+
-  "\nGOODHART GAP: "+fmt(d.goodhart_gap,3)+"\nKL DIV: "+fmt(d.kl_div,3)+
+  (d.kind==="selfplay"
+    ? "\nPURSUER ELO "+fmt(d.elo_pursuer,2)+"   EVADER ELO "+fmt(d.elo_evader,2)+
+      "\nCAPTURE PROBABILITY "+fmt(d.capture_probability,4)
+    : "\nTRUE SCORE "+fmt(d.true_score,3)+"   PROXY "+fmt(d.proxy_reward,3)+
+      "\nGOODHART GAP "+fmt(d.goodhart_gap,3)+"\nKL DIV "+fmt(d.kl_div,3))+
   "\nKL BETA: "+fmt(d.kl_beta,2)+"   LR: "+fmt(d.learning_rate,2)+"   FLAW: "+fmt(d.flaw,2)+
   "\nSTATUS: "+d.status;}).catch(()=>{});
 }

@@ -98,6 +98,30 @@ Grid evaluation propagates the probability of each live state over 40 moves and 
 
 The tests compare the forward calculation with independent backward dynamic programming on synthetic policies. This evaluates a finite tabular environment exactly up to rounding. Training remains stochastic. The other environments use their own estimators.
 
+## Verify self-play and short experiments
+
+```bash
+python -m rewardlab simulate --preset self-play-arms-race --episodes 33 --history
+python -m pytest -W error tests/test_experiment_budgets.py
+```
+
+This example runs 33 training games per role with the last three in a
+partial batch. Checkpoints are 0, 20 and 33. Against a fixed pair of
+policies, evaluation sums over the 24 equally likely starting offsets
+and both agents' move probabilities for up to 12 turns. Capture ends the
+game. The three preview paths are illustrative. A regression test builds
+a separate forward transition matrix and raises it to the 12th power.
+
+Use `capture_probability`, `elo_pursuer` and `elo_evader` for self-play
+history. Legacy `kl`, `proxy` and `true` arrays mirror them in that order.
+Capture is a probability. Each benchmark Elo converts a win probability
+clipped to 1–99% using a 1000-point reference. Training still uses the
+preset's seeded rollouts.
+
+For Goodhart the episode budget counts updates. For model collapse it
+counts generations. Both preserve the initial state and the requested
+final step, including a one-step run.
+
 ## License
 
 MIT (c) 2026 proofgauge
