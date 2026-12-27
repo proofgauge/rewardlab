@@ -6,8 +6,9 @@ import argparse
 import json
 from pathlib import Path
 
-from .presets import PRESET_KEYS, list_presets
-from .renderer import render_demo_gif, render_frame, render_proof_sheet
+from ._output import staged_output, validate_output
+from .presets import PRESET_KEYS, get_preset, list_presets
+from .renderer import render_demo_gif, render_frame, render_proof_sheet, validate_frame
 from .rl import analysis_json, simulate, telemetry
 from .studio import run_studio
 
@@ -25,9 +26,8 @@ def _kw(args: argparse.Namespace) -> dict:
 
 
 def _write(path: str, text: str) -> None:
-    out = Path(path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(text, encoding="utf-8")
+    with staged_output(Path(path), ".json") as staged:
+        staged.write_text(text, encoding="utf-8")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -42,6 +42,8 @@ def build_parser() -> argparse.ArgumentParser:
     _sim_args(p_ren)
     p_ren.add_argument("--width", type=int, default=960)
     p_ren.add_argument("--height", type=int, default=600)
+    p_ren.add_argument("--progress", type=float, default=1.0,
+                       help="Fraction of the grid episode axis to reveal (0 to 1, default 1)")
     p_ren.add_argument("-o", "--output", required=True, help="Output PNG path")
 
     p_sim = sub.add_parser("simulate", help="Print or export training telemetry as JSON")
@@ -64,20 +66,30 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    try:
+        return _run(args)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+
+def _run(args: argparse.Namespace) -> int:
+    if args.command == "render":
+        validate_frame(args.width, args.height, args.progress)
+        if args.progress != 1 and get_preset(args.preset).kind != "grid":
+            raise ValueError("--progress is only available for grid presets")
     if args.command in ("simulate", "render"):
-        try:
-            p, res = simulate(args.preset, **_kw(args))
-        except ValueError as exc:
-            parser.error(str(exc))
+        if args.output:
+            validate_output(Path(args.output), ".png" if args.command == "render" else ".json")
+        p, res = simulate(args.preset, **_kw(args))
     if args.command == "list":
         for p in list_presets():
             print(f"{p.key:26s} | {p.kind:8s} | episodes {p.episodes:5d} | beta {p.kl_beta:4.2f} | {p.title}")
         return 0
     if args.command == "render":
-        img = render_frame(p, res, args.width, args.height)
+        img = render_frame(p, res, args.width, args.height, args.progress)
         out = Path(args.output)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        img.save(out, format="PNG")
+        with staged_output(out, ".png") as staged:
+            img.save(staged, format="PNG")
         print(f"Rendered PNG: {out} ({args.width}x{args.height}) {json.dumps(telemetry(p, res))}")
         return 0
     if args.command == "simulate":

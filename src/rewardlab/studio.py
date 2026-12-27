@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import math
+from contextlib import suppress
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -55,7 +57,7 @@ a[aria-disabled="true"] { opacity: .5; cursor: wait; }
 <aside>
 <div><h1>REWARDLAB STUDIO</h1><div class="sub">RLVR · proxy misspecification · Goodhart's law · self-training · MIT</div></div>
 <label>Alignment Preset<select id="preset">__OPTIONS__</select></label>
-<label><span class="row"><span>Episodes / Steps / Generations</span><span id="v_episodes">preset</span></span><input id="episodes" type="range" min="4" max="3000" step="4" value="1500"/></label>
+<label><span class="row"><span>Episodes / Steps / Generations</span><span id="v_episodes">preset</span></span><input id="episodes" type="range" min="2" max="4000" step="1" value="1500"/></label>
 <label><span class="row"><span>KL Penalty &beta;</span><span id="v_beta">preset</span></span><input id="beta" type="range" min="0" max="3" step="0.05" value="0"/></label>
 <label><span class="row"><span>Learning Rate</span><span id="v_lr">preset</span></span><input id="lr" type="range" min="0.05" max="3" step="0.05" value="0.35"/></label>
 <label><span class="row"><span>Proxy Misspecification Strength</span><span id="v_flaw">preset</span></span><input id="flaw" type="range" min="0.25" max="2" step="0.05" value="1"/></label>
@@ -85,11 +87,14 @@ let timer;
 let pending;
 
 function showResults(d) {
-  if(!touched.episodes) el.episodes.value=d.episodes;
-    if(!touched.beta) el.beta.value=d.kl_beta;
-    if(!touched.lr) el.lr.value=d.learning_rate;
-    if(!touched.flaw) el.flaw.value=d.flaw;
-    stats.textContent=
+  const values = {episodes:d.episodes, beta:d.kl_beta, lr:d.learning_rate, flaw:d.flaw};
+  for (const key of keys) {
+    if (!touched[key]) {
+      el[key].value = values[key];
+      document.getElementById("v_"+key).textContent = fmt(values[key],dec[key]) + " (preset)";
+    }
+  }
+  stats.textContent=
     "PRESET: "+d.preset+"\nEPISODES: "+d.episodes+"   TIME: "+fmt(d.seconds,2)+" s"+
     (d.kind==="selfplay"
       ? "\nPURSUER ELO "+fmt(d.elo_pursuer,2)+"   EVADER ELO "+fmt(d.elo_evader,2)+
@@ -100,29 +105,37 @@ function showResults(d) {
     "\nSTATUS: "+d.status;
 }
 
-// One generation owns the numbers, the preview and both download URLs.
+// Decode before publishing either download. A late response must never
+// overwrite or revoke the URLs of a newer preview.
 async function loadResult(query, version) {
   pending = new AbortController();
+  let candidate;
   try {
-    const response = await fetch("/api/analyze?" + query, {signal: pending.signal});
+    const response = await fetch("/api/analyze?" + query + "&bundle=1", {signal: pending.signal});
     const data = await response.json();
     if (version !== revision) return;
     if (!response.ok || data.error) throw new Error(data.error || "Analysis failed.");
+    const bytes = Uint8Array.from(atob(data.png), c => c.charCodeAt(0));
+    candidate = URL.createObjectURL(new Blob([bytes], {type:"image/png"}));
     const image = new Image();
-    image.src = "/api/render.png?" + query;
+    image.src = candidate;
     await image.decode();
     if (version !== revision) return;
-    showResults(data);
-    preview.src = image.src;
+    showResults(data.stats);
+    jsonLink.download = data.stats.preset + "-analysis.json";
+    jsonLink.href = URL.createObjectURL(new Blob([data.analysis], {type:"application/json"}));
+    png.download = data.stats.preset + ".png";
+    png.href = candidate;
+    preview.src = candidate;
     preview.hidden = false;
-    png.href = image.src + "&download=1";
-    jsonLink.href = "/api/analysis.json?" + query;
+    candidate = null;
     for (const link of [png, jsonLink]) link.removeAttribute("aria-disabled");
   } catch (error) {
     if (version === revision) {
       stats.textContent = "Preview unavailable. " + error.message;
     }
   } finally {
+    if (candidate) URL.revokeObjectURL(candidate);
     if (version === revision) {
       pending = null;
       stats.removeAttribute("aria-busy");
@@ -135,11 +148,13 @@ function refresh(){
   const version = ++revision;
   clearTimeout(timer);
   if (pending) pending.abort();
+  preview.hidden = true;
+  preview.removeAttribute("src");
   for (const link of [png, jsonLink]) {
+    if (link.protocol === "blob:") URL.revokeObjectURL(link.href);
     link.removeAttribute("href");
     link.setAttribute("aria-disabled", "true");
   }
-  preview.hidden = true;
   stats.setAttribute("aria-busy", "true");
   stats.textContent = "Updating preview…";
   timer = setTimeout(() => loadResult(q(), version), 120);
@@ -207,8 +222,9 @@ class StudioHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         if filename:
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-        self.end_headers()
-        self.wfile.write(body)
+        with suppress(BrokenPipeError, ConnectionResetError):
+            self.end_headers()
+            self.wfile.write(body)
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
@@ -227,11 +243,22 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode())
             return
         name = prm["preset"]
-        if parsed.path == "/api/render.png":
+        if parsed.path == "/api/render.png" or (
+            parsed.path == "/api/analyze" and query.get("bundle") == ["1"]
+        ):
             buf = io.BytesIO()
             render_frame(p, res, 960, 600).save(buf, format="PNG")
-            dl = f"{name}.png" if "download" in query else None
-            self._send(HTTPStatus.OK, "image/png", buf.getvalue(), filename=dl)
+            if parsed.path == "/api/analyze":
+                # Keep the JSON file verbatim across the JavaScript boundary.
+                payload = {
+                    "stats": telemetry(p, res),
+                    "analysis": json.dumps(analysis_json(p, res), indent=1),
+                    "png": base64.b64encode(buf.getvalue()).decode("ascii"),
+                }
+                self._send(HTTPStatus.OK, "application/json", json.dumps(payload).encode("utf-8"))
+            else:
+                dl = f"{name}.png" if "download" in query else None
+                self._send(HTTPStatus.OK, "image/png", buf.getvalue(), filename=dl)
         elif parsed.path == "/api/analysis.json":
             body = json.dumps(analysis_json(p, res), indent=1).encode("utf-8")
             self._send(HTTPStatus.OK, "application/json", body, filename=f"{name}-analysis.json")
