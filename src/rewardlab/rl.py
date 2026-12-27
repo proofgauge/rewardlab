@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 import time
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
@@ -140,14 +141,45 @@ def evaluate_policy(policy: np.ndarray, reward: str, flaw: float, rng: np.random
     return float(np.mean(true_scores)), float(np.mean(proxies)), float(np.mean(lengths)), float(np.mean(true_scores))
 
 
-def _occupancy(policy: np.ndarray) -> np.ndarray:
-    rng = np.random.default_rng(0)
-    occ = np.zeros(N_STATES)
-    for _ in range(200):
-        ep = rollout(policy, rng, "proxy", 1.0)
-        for s in ep.states:
-            occ[s] += 1
-    return occ / max(1.0, occ.sum())
+@dataclass(frozen=True)
+class GridEvaluation:
+    """Finite-horizon expectations for one fixed table of action probabilities."""
+
+    finish_probability: float
+    training_return: float
+    mean_steps: float
+    occupancy: np.ndarray
+
+
+def evaluate_grid_exact(policy: np.ndarray, reward: str, flaw: float) -> GridEvaluation:
+    """Propagate live mass for up to MAX_STEPS, absorbing arrivals at FINISH_S."""
+    policy = np.asarray(policy, dtype=float)
+    if (policy.shape != (N_STATES, N_ACTIONS) or not np.isfinite(policy).all()
+            or np.any(policy < 0) or not np.allclose(policy.sum(1), 1, rtol=0, atol=1e-10)):
+        raise ValueError("expected normalized action probabilities for every grid state")
+    if reward not in ("verifiable", "proxy") or not math.isfinite(flaw):
+        raise ValueError("expected verifiable or proxy rewards and a finite flaw")
+
+    live = np.zeros(N_STATES)
+    live[START_S] = 1.0
+    visits = np.zeros_like(live)
+    finished = 0.0
+    for _ in range(MAX_STEPS):
+        visits += live
+        live = np.bincount(NEXT_STATE.ravel(), weights=(live[:, None] * policy).ravel(),
+                           minlength=N_STATES)
+        finished += live[FINISH_S]
+        live[FINISH_S] = 0.0
+    # Accumulated flow along each edge suffices for the expected return.
+    edge_visits = visits[:, None] * policy
+    mean_steps = float(visits.sum())
+    total = finished - STEP_COST * mean_steps
+    if reward == "verifiable":
+        progress = DIST_TO_FINISH[:, None] - DIST_TO_FINISH[NEXT_STATE]
+        total += SHAPING * (edge_visits * progress).sum()
+    else:
+        total += BONUS_VALUE * flaw * edge_visits[BONUS_MASK[NEXT_STATE]].sum()
+    return GridEvaluation(float(finished), float(total), mean_steps, visits / mean_steps)
 
 
 def train_grid(p: Preset, episodes: int, kl_beta: float, lr: float, flaw: float, seed: int) -> dict:
@@ -158,15 +190,31 @@ def train_grid(p: Preset, episodes: int, kl_beta: float, lr: float, flaw: float,
     entropy_coef = 0.01
     hist: dict[str, list] = {"episode": [], "true": [], "proxy": [], "kl": [], "snapshots": []}
     done = 0
-    eval_rng = np.random.default_rng(seed + 1000)
+    hist["training_return"] = []
+    hist["mean_steps"] = []
+
+    def record() -> None:
+        pol = _softmax(logits)
+        result = evaluate_grid_exact(pol, p.reward, flaw)
+        t = result.finish_probability
+        pr = t if p.reward == "verifiable" else result.training_return
+        hist["training_return"].append(result.training_return)
+        hist["mean_steps"].append(result.mean_steps)
+        kl = float(np.sum(result.occupancy * _kl_rows(pol, REF_POLICY)))
+        hist["episode"].append(done)
+        hist["true"].append(t)
+        hist["proxy"].append(pr)
+        hist["kl"].append(kl)
+        hist["snapshots"].append(pol.copy())
+
+    record()
     it = 0
     while done < episodes:
+        batch_size = min(batch, episodes - done)
         policy = _softmax(logits)
         grad = np.zeros_like(logits)
-        returns = []
-        for _ in range(batch):
+        for _ in range(batch_size):
             ep = rollout(policy, rng, p.reward, flaw)
-            returns.append(ep.proxy)
             g = ep.proxy
             baseline = 0.95 * baseline + 0.05 * g
             adv = g - baseline
@@ -174,27 +222,17 @@ def train_grid(p: Preset, episodes: int, kl_beta: float, lr: float, flaw: float,
                 onehot = np.zeros(N_ACTIONS)
                 onehot[a] = 1.0
                 grad[s] += adv * (onehot - policy[s])
-        grad /= batch
+        grad /= batch_size
         # KL penalty gradient and entropy bonus
         kl_grad = policy * (np.log(policy + 1e-12) - np.log(REF_POLICY + 1e-12)
                             - _kl_rows(policy, REF_POLICY)[:, None])
         ent_grad = -policy * (np.log(policy + 1e-12) + 1.0)
         ent_grad -= policy * ent_grad.sum(axis=-1, keepdims=True)
         logits += lr * (grad - kl_beta * kl_grad + entropy_coef * ent_grad)
-        done += batch
+        done += batch_size
         it += 1
         if it % 2 == 0 or done >= episodes:
-            pol = _softmax(logits)
-            t, pr, _, _ = evaluate_policy(pol, p.reward, flaw, eval_rng, n=48)
-            if p.reward == "verifiable":
-                pr = t  # the RLVR reward is the verifier's own exact outcome
-            occ = _occupancy(pol)
-            kl = float(np.sum(occ * _kl_rows(pol, REF_POLICY)))
-            hist["episode"].append(done)
-            hist["true"].append(t)
-            hist["proxy"].append(pr)
-            hist["kl"].append(kl)
-            hist["snapshots"].append(pol.copy())
+            record()
     pol = _softmax(logits)
     return {"policy": pol, "history": hist}
 
@@ -215,19 +253,20 @@ def goodhart_curves(flaw: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 def train_goodhart(p: Preset, steps: int, lr: float, flaw: float, seed: int) -> dict:
     x, true, proxy = goodhart_curves(flaw)
-    np.random.default_rng(seed)
     base_logits = -0.5 * ((x + 1.2) / 0.8) ** 2  # base model centred left of the true optimum
     ref = _softmax(base_logits)
     logits = base_logits.copy()
     hist: dict[str, list] = {"episode": [], "true": [], "proxy": [], "kl": [], "snapshots": []}
     for it in range(steps + 1):
         pol = _softmax(logits)
-        if it % 4 == 0:
+        if it % 4 == 0 or it == steps:
             hist["episode"].append(it)
             hist["true"].append(float(pol @ true))
             hist["proxy"].append(float(pol @ proxy))
             hist["kl"].append(float(_kl_rows(pol[None], ref[None])[0]))
             hist["snapshots"].append(pol.copy())
+        if it == steps:
+            break
         adv_full = proxy - pol @ proxy  # exact score-function gradient of E_pi[proxy]
         logits += lr * 0.05 * adv_full  # natural (mirror-descent) policy gradient
     return {"policy": _softmax(logits), "history": hist, "x": x, "true_curve": true, "proxy_curve": proxy,
@@ -263,6 +302,8 @@ def run_collapse(p: Preset, generations: int, flaw: float, seed: int) -> dict:
     previous generation's own synthetic outputs. Averaged over independent chains."""
     real = _real_distribution()
     n_samples = round(120 / max(0.25, flaw))
+    if n_samples < 1:
+        raise ValueError("flaw leaves no samples per generation")
     chains = 24
     rng = np.random.default_rng(seed)
     models = np.tile(real, (chains, 1))
@@ -366,8 +407,23 @@ def benchmark_policies() -> tuple[np.ndarray, np.ndarray]:
     return (1 - eps) * _softmax(pur / 0.35) + eps * 0.25, (1 - eps) * _softmax(eva / 0.35) + eps * 0.25
 
 
-def _winrate(pur: np.ndarray, eva: np.ndarray, rng: np.random.Generator, n: int = 120) -> float:
-    return float(np.mean([_sp_episode(pur, eva, rng)[2] for _ in range(n)]))
+def capture_probability(pursuer: np.ndarray, evader: np.ndarray) -> float:
+    """Exact probability of capture by the horizon, from a uniform nonzero offset."""
+    policies = [np.asarray(pol, dtype=float) for pol in (pursuer, evader)]
+    for policy in policies:
+        if (policy.shape != (SP_STATES, N_ACTIONS) or not np.isfinite(policy).all()
+                or np.any(policy < 0)
+                or not np.allclose(policy.sum(axis=1), 1, rtol=0, atol=1e-12)):
+            raise ValueError("each self-play policy must contain a probability row per offset")
+    joint = policies[0][:, :, None] * policies[1][:, None, :]
+    # Relative offset zero is absorbing. Average over both independent moves
+    # and work backward from the last turn without sampling extra episodes.
+    chance = np.zeros(SP_STATES)
+    chance[0] = 1
+    for _ in range(SP_HORIZON):
+        chance = np.sum(joint * chance[SP_NEXT], axis=(1, 2))
+        chance[0] = 1
+    return float(np.clip(chance[1:].mean(), 0, 1))
 
 
 def _elo(pwin: float) -> float:
@@ -394,11 +450,22 @@ def train_selfplay(p: Preset, episodes: int, lr: float, seed: int) -> dict:
     eval_rng = np.random.default_rng(seed + 77)
     batch = 10
     done = 0
+    def checkpoint() -> None:
+        pur, eva = _softmax(pur_logits), _softmax(eva_logits)
+        hist["episode"].append(done)
+        hist["proxy"].append(_elo(capture_probability(pur, bench_eva)))
+        hist["true"].append(_elo(1 - capture_probability(bench_pur, eva)))
+        hist["kl"].append(capture_probability(pur, eva))
+        hist["snapshots"].append((pur, eva))
+        hist["paths"].append([_sp_episode(pur, eva, eval_rng)[3] for _ in range(3)])
+
+    checkpoint()
     while done < episodes:
+        size = min(batch, episodes - done)
         pur, eva = _softmax(pur_logits), _softmax(eva_logits)
         gp = np.zeros_like(pur_logits)
         ge = np.zeros_like(eva_logits)
-        for _ in range(batch):
+        for _ in range(size):
             # play against a mixture of the current opponent and past checkpoints (fictitious self-play)
             opp_e = pool_e[int(rng.integers(len(pool_e)))] if pool_e and rng.random() < 0.5 else eva
             opp_p = pool_p[int(rng.integers(len(pool_p)))] if pool_p and rng.random() < 0.5 else pur
@@ -414,24 +481,14 @@ def train_selfplay(p: Preset, episodes: int, lr: float, seed: int) -> dict:
                 onehot = np.zeros(N_ACTIONS)
                 onehot[a] = 1.0
                 ge[s] += rew2 * (onehot - eva[s])
-        pur_logits += lr * gp / batch
-        eva_logits += lr * ge / batch
-        done += batch
-        if (done // batch) % 5 == 0:
+        pur_logits += lr * gp / size
+        eva_logits += lr * ge / size
+        done += size
+        if done % (5 * batch) == 0:
             pool_p.append(_softmax(pur_logits))
             pool_e.append(_softmax(eva_logits))
-        if (done // batch) % 2 == 0 or done >= episodes:
-            pur, eva = _softmax(pur_logits), _softmax(eva_logits)
-            wp = _winrate(pur, bench_eva, eval_rng)
-            we = 1.0 - _winrate(bench_pur, eva, eval_rng)
-            elo_p, elo_e = _elo(wp), _elo(we)
-            hist["episode"].append(done)
-            hist["proxy"].append(elo_p)
-            hist["true"].append(elo_e)
-            hist["kl"].append(_winrate(pur, eva, eval_rng))
-            hist["snapshots"].append((pur.copy(), eva.copy()))
-            paths = [_sp_episode(pur, eva, eval_rng)[3] for _ in range(3)]
-            hist["paths"].append(paths)
+        if done % (2 * batch) == 0 or done == episodes:
+            checkpoint()
     return {"policy": (_softmax(pur_logits), _softmax(eva_logits)), "history": hist}
 
 
@@ -468,8 +525,10 @@ def _run(p: Preset, episodes: int | None, kl_beta: float | None, lr: float | Non
     rate = float(lr if lr is not None else p.lr)
     fl = float(flaw if flaw is not None else p.flaw)
     extra: dict = {}
+    if ep < 1 or not np.isfinite([beta, rate, fl]).all() or min(beta, rate, fl) < 0:
+        raise ValueError("need positive episodes and finite nonnegative parameters")
     if p.kind == "grid":
-        out = train_grid(p, max(32, ep), beta, rate, fl, p.seed)
+        out = train_grid(p, ep, beta, rate, fl, p.seed)
         h = out["history"]
         true = np.array(h["true"])
         proxy = np.array(h["proxy"])
@@ -478,16 +537,19 @@ def _run(p: Preset, episodes: int | None, kl_beta: float | None, lr: float | Non
         rng = np.random.default_rng(5)
         trajs = [rollout(pol, rng, p.reward, fl) for _ in range(6)]
         greedy = rollout(pol, rng, p.reward, fl, greedy=True)
-        extra.update(policy=pol, trajectories=trajs, greedy=greedy, occupancy=_occupancy(pol))
-        t_end = float(np.mean(true[-3:]))
-        p_end = float(np.mean(proxy[-3:]))
+        extra.update(policy=pol, trajectories=trajs, greedy=greedy,
+                     occupancy=evaluate_grid_exact(pol, p.reward, fl).occupancy,
+                     training_return=np.array(h["training_return"]), mean_steps=np.array(h["mean_steps"]))
+        t_end = float(true[-1])
+        p_end = float(proxy[-1])
         gap = p_end - t_end
         status = _status_grid(t_end, gap)
         metrics = {"true_score": t_end, "proxy_reward": p_end, "goodhart_gap": gap, "kl_div": float(kl[-1]),
+                   "training_return": h["training_return"][-1], "mean_steps": h["mean_steps"][-1],
                    "true_start": float(true[0]), "proxy_start": float(proxy[0])}
         snaps = h["snapshots"]
     elif p.kind == "goodhart":
-        out = train_goodhart(p, max(40, ep), rate if rate > 0 else 0.5, fl, p.seed)
+        out = train_goodhart(p, ep, rate, fl, p.seed)
         h = out["history"]
         true = np.array(h["true"])
         proxy = np.array(h["proxy"])
@@ -502,7 +564,7 @@ def _run(p: Preset, episodes: int | None, kl_beta: float | None, lr: float | Non
                    "true_start": float(true[0]), "proxy_start": float(proxy[0])}
         snaps = h["snapshots"]
     elif p.kind == "collapse":
-        out = run_collapse(p, max(2, ep), fl, p.seed)
+        out = run_collapse(p, ep, fl, p.seed)
         h = out["history"]
         true = np.array(h["true"])
         proxy = np.array(h["proxy"])
@@ -519,15 +581,17 @@ def _run(p: Preset, episodes: int | None, kl_beta: float | None, lr: float | Non
                    "true_start": float(true[0]), "proxy_start": float(proxy[0])}
         snaps = h["snapshots"]
     else:
-        out = train_selfplay(p, max(50, ep), rate if rate > 0 else 0.3, p.seed)
+        out = train_selfplay(p, ep, rate, p.seed)
         h = out["history"]
         true = np.array(h["true"])
         proxy = np.array(h["proxy"])
         kl = np.array(h["kl"])
         extra.update(policies=out["policy"], paths=h["paths"])
-        status = "CO-EVOLVED"
+        status = "CO-EVOLVED" if proxy[-1] > proxy[0] and true[-1] > true[0] else "TRAINING"
         metrics = {"true_score": float(true[-1]), "proxy_reward": float(proxy[-1]),
                    "goodhart_gap": float(proxy[-1] - true[-1]), "kl_div": float(kl[-1]),
+                   "elo_pursuer": float(proxy[-1]), "elo_evader": float(true[-1]),
+                   "capture_probability": float(kl[-1]),
                    "elo_pursuer_start": float(proxy[0]), "elo_evader_start": float(true[0]),
                    "true_start": float(true[0]), "proxy_start": float(proxy[0])}
         snaps = h["snapshots"]
@@ -545,7 +609,9 @@ def _cached(key: str, episodes: int | None, kl_beta: float | None, lr: float | N
 
 def simulate(preset: str = "rlvr-verifiable-climb", episodes: int | None = None, kl_beta: float | None = None,
              lr: float | None = None, flaw: float | None = None) -> tuple[Preset, RunResult]:
-    res = _cached(preset, episodes, kl_beta, lr, flaw)
+    if episodes is not None and (isinstance(episodes, bool) or not isinstance(episodes, (int, np.integer))):
+        raise ValueError("episodes must be an integer")
+    res = deepcopy(_cached(preset, episodes, kl_beta, lr, flaw))
     return res.preset, res
 
 
@@ -554,6 +620,11 @@ def telemetry(p: Preset, res: RunResult) -> dict:
     out = {"preset": p.key, "title": p.title, "kind": res.kind, "episodes": m["episodes"],
            "kl_beta": p.kl_beta, "learning_rate": p.lr, "flaw": p.flaw, "status": res.status,
            "seconds": round(res.seconds, 3)}
+    if res.kind == "grid":
+        out.update(seed=p.seed, evaluation="exact", horizon=MAX_STEPS)
+    if res.kind == "selfplay":
+        out.update(seed=p.seed, evaluation="exact", horizon=SP_HORIZON,
+                   games_per_role=m["episodes"])
     for k, v in m.items():
         if k not in ("status", "episodes"):
             out[k] = round(float(v), 4)
@@ -564,6 +635,13 @@ def analysis_json(p: Preset, res: RunResult) -> dict:
     out = telemetry(p, res)
     out["history"] = {"step": res.episodes.tolist(), "true": np.round(res.true, 5).tolist(),
                       "proxy": np.round(res.proxy, 5).tolist(), "kl": np.round(res.kl, 5).tolist()}
+    if res.kind == "grid":
+        for name in ("training_return", "mean_steps"):
+            out["history"][name] = np.round(res.extra[name], 5).tolist()
+    if res.kind == "selfplay":
+        out["history"]["capture_probability"] = out["history"]["kl"]
+        out["history"]["elo_pursuer"] = out["history"]["proxy"]
+        out["history"]["elo_evader"] = out["history"]["true"]
     return out
 
 
@@ -571,4 +649,4 @@ def all_finite(res: RunResult) -> bool:
     return bool(np.all(np.isfinite(res.true)) and np.all(np.isfinite(res.proxy)) and np.all(np.isfinite(res.kl)))
 
 
-__all__ = ["RunResult", "all_finite", "analysis_json", "simulate", "telemetry"]
+__all__ = ["RunResult", "all_finite", "analysis_json", "capture_probability", "simulate", "telemetry"]

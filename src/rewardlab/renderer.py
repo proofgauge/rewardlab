@@ -6,8 +6,9 @@ import itertools
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from ._output import staged_output, validate_output
 from .presets import PRESET_LIST, Preset
 from .rl import (
     ARENA,
@@ -76,7 +77,7 @@ def _glow_line(img: Image.Image, pts, color, width: int) -> None:
 
 def _draw_grid_panel(img: Image.Image, box, p: Preset, res: RunResult, s: float, progress: float) -> None:
     d = ImageDraw.Draw(img)
-    _panel(d, box, "AGENT TRAJECTORY  ·  LAGOON GRIDWORLD", s)
+    _panel(d, box, "FINAL POLICY  ·  OCCUPANCY AND SAMPLE PATHS", s)
     x0, y0, x1, y1 = box
     top = y0 + 32 * s
     cw = min((x1 - x0 - 28 * s) / GRID_COLS, (y1 - top - 34 * s) / GRID_ROWS)
@@ -107,8 +108,10 @@ def _draw_grid_panel(img: Image.Image, box, p: Preset, res: RunResult, s: float,
     # trajectories of the final policy (progress reveals prefix)
     trajs = res.extra["trajectories"]
     for k, ep in enumerate(trajs[:4]):
-        cells = [*ep.states, FINISH[0] * GRID_COLS + FINISH[1] if ep.finished else ep.states[-1]]
-        n = max(2, int(len(cells) * progress))
+        cells = list(ep.states)
+        if ep.finished:
+            cells.append(FINISH[0] * GRID_COLS + FINISH[1])
+        n = 1 + int((len(cells) - 1) * progress)
         pts = []
         for st in cells[:n]:
             r, c = divmod(st, GRID_COLS)
@@ -258,6 +261,19 @@ def _series_labels(kind: str) -> tuple[str, str, str]:
     return "proxy reward", "true objective (finish rate)", "episodes"
 
 
+def _grid_times(res: RunResult) -> np.ndarray:
+    xs = np.asarray(res.episodes, dtype=float)
+    return (xs - xs[0]) / max(1, xs[-1] - xs[0])
+
+
+def _checkpoint_count(res: RunResult, progress: float) -> int:
+    if res.kind != "grid":
+        return max(2, round(1 + progress * (len(res.episodes) - 1)))
+    # The last batch may contain only one episode. Compare on the same
+    # normalized axis as the plot, including a checkpoint exactly at progress.
+    return int(np.searchsorted(_grid_times(res), progress, side="right"))
+
+
 def _draw_curves(img: Image.Image, box, res: RunResult, s: float, progress: float) -> None:
     d = ImageDraw.Draw(img)
     a_lab, b_lab, xlab = _series_labels(res.kind)
@@ -292,10 +308,17 @@ def _draw_curves(img: Image.Image, box, res: RunResult, s: float, progress: floa
                fill=MUTED, font=_font(9 * s, mono=True), anchor="rm")
     _axes(d, (px0, py0, px1, py1), s, "", "")
     d.text((px1, py1 + 12 * s), xlab, fill=MUTED, font=_font(9 * s), anchor="rm")
-    n = max(2, round(1 + progress * (len(xs) - 1)))
+    n = _checkpoint_count(res, progress)
+    if res.kind == "grid":
+        d.text((px0, py1 + 12 * s), f"Checkpoint {int(xs[n - 1])} / {int(xs[-1])}",
+               fill=TEXT, font=_font(10 * s, mono=True), anchor="lm")
     for series, col in ((res.proxy, AMBER), (res.true, CYAN)):
         pts = [(X(xs[i]), Y(series[i])) for i in range(n)]
         _glow_line(img, pts, col, max(1, int(2 * s)))
+        if len(pts) == 1:
+            x, y = pts[0]
+            radius = 3 * s
+            d.ellipse((x - radius, y - radius, x + radius, y + radius), fill=col)
     if res.kind == "goodhart":
         pk = int(np.argmax(res.true))
         if pk < n:
@@ -311,16 +334,23 @@ def _draw_kl(img: Image.Image, box, res: RunResult, s: float, progress: float) -
     x0, y0, x1, y1 = box
     d.rounded_rectangle(box, radius=int(6 * s), fill=PANEL, outline=BORDER, width=1)
     d.text((x0 + 10 * s, (y0 + y1) / 2), label, fill=MUTED, font=_font(10 * s), anchor="lm")
-    bx0 = x0 + 12 * s + d.textlength("pursuer capture rate vs co-evolving evader", font=_font(10 * s)) + 10 * s
+    reserved = label if res.kind == "grid" else "pursuer capture rate vs co-evolving evader"
+    bx0 = x0 + 22 * s + d.textlength(reserved, font=_font(10 * s))
     bx1 = x1 - 70 * s
     kl = res.kl
-    n = max(2, round(1 + progress * (len(kl) - 1)))
+    n = _checkpoint_count(res, progress)
     kmax = max(1e-9, float(kl.max()))
     bw = (bx1 - bx0) / len(kl)
+    times = _grid_times(res) if res.kind == "grid" else None
     top, bot = y0 + 6 * s, y1 - 6 * s
     for i in range(n):
         h = (bot - top) * kl[i] / kmax
-        xa, xb = bx0 + i * bw + 0.5, bx0 + (i + 1) * bw - 0.5
+        if times is not None:
+            center = bx0 + times[i] * (bx1 - bx0)
+            radius = min(3 * s, max(0, bw - 1) / 2)
+            xa, xb = center - radius, center + radius
+        else:
+            xa, xb = bx0 + i * bw + 0.5, bx0 + (i + 1) * bw - 0.5
         d.rectangle([xa, bot - h, max(xa, xb), bot], fill=VIOLET)
     d.text((x1 - 10 * s, (y0 + y1) / 2), f"{kl[min(n, len(kl)) - 1]:.3f}", fill=TEXT, font=_font(11 * s, mono=True),
            anchor="rm")
@@ -351,17 +381,38 @@ def _hud_items(p: Preset, res: RunResult) -> list[tuple[str, str]]:
             ("KL DIV", _fmt(m["kl_div"]))]
 
 
+def validate_frame(width: int, height: int, progress: float) -> None:
+    if width < 2 or height < 2:
+        raise ValueError("width and height must each be at least 2 pixels")
+    if not 0 <= progress <= 1:
+        raise ValueError("progress must be a finite fraction from 0 to 1")
+
+
 def render_frame(p: Preset, res: RunResult, width: int = 960, height: int = 600, progress: float = 1.0,
                  banner: str | None = None, compact_title: str | None = None) -> Image.Image:
+    """Reveal grid curves through the last completed checkpoint, keeping the final summary."""
+    validate_frame(width, height, progress)
+    target = (width, height)
+    if res.kind == "grid":
+        # Lay out with enough room for labels and square cells. Extra-wide
+        # or tall canvases get margins rather than stretched grid cells.
+        aspect = min(1.8, max(0.5, height / width))
+        width = max(720, min(width, 2 * height))
+        height = round(width * aspect)
     s = width / 960.0
     img = Image.new("RGB", (width, height), BG)
     d = ImageDraw.Draw(img)
     # header
-    d.text((18 * s, 12 * s), "rewardlab", fill=TEXT, font=_font(22 * s, bold=True))
-    d.text((132 * s, 19 * s), "RLVR · proxy misspecification · Goodhart's law · recursive self-training",
+    title_font = _font(22 * s, bold=True)
+    d.text((18 * s, 12 * s), "rewardlab", fill=TEXT, font=title_font)
+    subtitle_x = 30 * s + d.textlength("rewardlab", font=title_font)
+    d.text((subtitle_x, 19 * s), "RLVR · proxy misspecification · Goodhart's law · recursive self-training",
            fill=MUTED, font=_font(11 * s))
     d.text((18 * s, 42 * s), compact_title or p.title, fill=CYAN, font=_font(15 * s, bold=True))
     d.text((18 * s, 62 * s), p.tagline, fill=MUTED, font=_font(11 * s))
+    if res.kind == "grid" and progress < 1:
+        d.text((width - 18 * s, 19 * s), "FINAL POLICY SUMMARY", fill=TEXT, font=_font(11 * s, bold=True),
+               anchor="rt")
     # HUD row
     hy0, hy1 = 84 * s, 128 * s
     items = _hud_items(p, res)
@@ -387,6 +438,11 @@ def render_frame(p: Preset, res: RunResult, width: int = 960, height: int = 600,
     curves = (width * 0.47 + 12 * s, top, width - 18 * s, right_bottom - kl_h - 8 * s)
     klbox = (width * 0.47 + 12 * s, right_bottom - kl_h, width - 18 * s, right_bottom)
     if res.kind == "grid":
+        if height > width * 0.8:
+            split = top + (right_bottom - top) * 0.60
+            left = (hx0, top, hx1, split - 8 * s)
+            curves = (hx0, split, hx1, right_bottom - kl_h - 8 * s)
+            klbox = (hx0, right_bottom - kl_h, hx1, right_bottom)
         _draw_grid_panel(img, left, p, res, s, progress)
     elif res.kind == "goodhart":
         _draw_goodhart_panel(img, left, p, res, s, progress)
@@ -405,15 +461,21 @@ def render_frame(p: Preset, res: RunResult, width: int = 960, height: int = 600,
         d.rounded_rectangle([bx - tw / 2 - 10 * s, by - 11 * s, bx + tw / 2 + 10 * s, by + 11 * s], radius=int(6 * s),
                             fill=(10, 12, 20), outline=CYAN)
         d.text((bx, by), banner, fill=TEXT, font=f, anchor="mm")
+    if img.size != target:
+        return ImageOps.pad(img, target, method=Image.Resampling.LANCZOS, color=BG)
     return img
 
 
-def render_preset(key: str, width: int = 960, height: int = 600, **overrides) -> Image.Image:
+def render_preset(key: str, width: int = 960, height: int = 600, *, progress: float = 1.0,
+                  **overrides) -> Image.Image:
+    validate_frame(width, height, progress)
     p, res = simulate(key, **overrides)
-    return render_frame(p, res, width, height)
+    return render_frame(p, res, width, height, progress)
 
 
 def render_proof_sheet(output: str | Path = "docs/proof-sheet.png") -> Path:
+    out = Path(output)
+    validate_output(out, ".png")
     tw, th, pad, header, cols = 960, 600, 16, 84, 3
     rows = 2
     sheet = Image.new("RGB", (cols * tw + (cols + 1) * pad, header + rows * th + (rows + 1) * pad), BG)
@@ -432,9 +494,8 @@ def render_proof_sheet(output: str | Path = "docs/proof-sheet.png") -> Path:
         y = header + pad + r * (th + pad)
         sheet.paste(tile, (x, y))
         ImageDraw.Draw(sheet).rectangle([x, y, x + tw - 1, y + th - 1], outline=(44, 52, 72), width=1)
-    out = Path(output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    sheet.save(out, format="PNG")
+    with staged_output(out, ".png") as path:
+        sheet.save(path, format="PNG")
     return out
 
 
@@ -442,8 +503,9 @@ def _side_by_side(a: Image.Image, b: Image.Image, la: str, lb: str) -> Image.Ima
     w, h = 480, 270
     canvas = Image.new("RGB", (w, h), BG)
     half = w // 2
-    canvas.paste(a.resize((half, h), Image.Resampling.LANCZOS), (0, 0))
-    canvas.paste(b.resize((half, h), Image.Resampling.LANCZOS), (half, 0))
+    panel_size = (half, h - 18)
+    canvas.paste(a.resize(panel_size, Image.Resampling.LANCZOS), (0, 0))
+    canvas.paste(b.resize(panel_size, Image.Resampling.LANCZOS), (half, 0))
     d = ImageDraw.Draw(canvas)
     d.line([(half, 0), (half, h)], fill=BORDER, width=1)
     for x, lab, col in ((4, la, CYAN), (half + 4, lb, AMBER)):
@@ -461,19 +523,21 @@ def demo_frames(n: int = 60) -> list[Image.Image]:
     for k in range(n):
         u = k / max(1, n - 1)
         prog = min(1.0, u * 1.15)
-        a = render_frame(pa, ra, 960, 540, progress=prog)
-        b = render_frame(pb, rb, 960, 540, progress=prog)
+        # Three times the 240x252 viewport, leaving a caption strip below.
+        a = render_frame(pa, ra, 720, 756, progress=prog)
+        b = render_frame(pb, rb, 720, 756, progress=prog)
         frames.append(_side_by_side(a, b, "RLVR: VERIFIABLE REWARD", "PROXY MISSPECIFICATION"))
     frames += [frames[-1]] * 10
     return frames
 
 
 def render_demo_gif(output: str | Path = "docs/demo.gif") -> Path:
+    out = Path(output)
+    validate_output(out, ".gif")
     imgs = demo_frames()
     pal = [im.quantize(colors=128, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE) for im in imgs]
-    out = Path(output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    pal[0].save(out, save_all=True, append_images=pal[1:], duration=100, loop=0, optimize=False)
+    with staged_output(out, ".gif") as path:
+        pal[0].save(path, format="GIF", save_all=True, append_images=pal[1:], duration=100, loop=0, optimize=False)
     return out
 
 

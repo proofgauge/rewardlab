@@ -126,7 +126,8 @@ def test_cli(tmp_path, capsys):
     png = tmp_path / "a.png"
     assert main(["render", "--preset", "goodhart-overoptimization", "-o", str(png), "--width", "640",
                  "--height", "400"]) == 0
-    assert Image.open(png).size == (640, 400)
+    with Image.open(png) as image:
+        assert image.size == (640, 400)
     out = tmp_path / "a.json"
     assert main(["simulate", "--preset", "model-collapse-loop", "--history", "-o", str(out)]) == 0
     data = json.loads(out.read_text())
@@ -136,10 +137,12 @@ def test_cli(tmp_path, capsys):
     assert json.loads(out[out.rindex("\n{") + 1:])["kl_beta"] == 2.0
     sheet = tmp_path / "sheet.png"
     assert main(["sheet", "-o", str(sheet)]) == 0
-    assert Image.open(sheet).size[0] > 2000
+    with Image.open(sheet) as image:
+        assert image.size[0] > 2000
     gif = tmp_path / "demo.gif"
     assert main(["demo", "-o", str(gif)]) == 0
-    assert Image.open(gif).n_frames > 10
+    with Image.open(gif) as image:
+        assert image.n_frames > 10
     assert gif.stat().st_size < 8_000_000
 
 
@@ -168,8 +171,10 @@ def test_studio_server():
         assert data["status"] == "ALIGNED"
         js = json.loads(urllib.request.urlopen(base + "/api/analysis.json?preset=goodhart-overoptimization").read())
         assert "history" in js
-        with pytest.raises(urllib.error.HTTPError):
+        with pytest.raises(urllib.error.HTTPError) as exc:
             urllib.request.urlopen(base + "/api/analyze?preset=bad")
+        with exc.value as response:
+            assert response.code == 400
     finally:
         server.shutdown()
         server.server_close()

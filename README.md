@@ -63,10 +63,38 @@ rewardlab studio --port 8765
 Common overrides: `--episodes`, `--beta` (KL penalty), `--lr` (learning rate),
 `--flaw` (proxy misspecification strength).
 
+### Build a grid diagram for a slide
+
+```bash
+rewardlab render --episodes 33 --progress 0.95 --width 1080 --height 1920 -o early.png
+rewardlab render --episodes 33 --progress 0.97 --width 1080 --height 1920 -o later.png
+```
+
+`--progress` sets the visible fraction of the episode axis for a grid preset.
+The two examples show checkpoints 0 and 32 respectively because the stored
+episodes are 0, 32 and 33. The default of 1 shows every checkpoint. The
+curves and the KL strip advance together, with no interpolation. The top
+scores, status and occupancy describe the **final policy** throughout.
+The paths reveal prefixes of samples from that same policy. To make multiple
+frames from one run in Python, keep the result and call
+`rewardlab.renderer.render_frame(preset, result, progress=fraction)` for each frame.
+
+Portrait frames stack the grid above the chart. Extra-wide or tall frames
+keep square cells by adding margins. The demo keeps its two captions below
+the diagrams. Use larger frames for legible text on a slide.
+
+Choose a regular output file ending in `.png`, `.gif` or `.json` as appropriate.
+Extensionless names also work. Symbolic links and conflicting extensions
+are refused. Each file is staged beside its destination and replaced only
+after writing succeeds, so an interrupted encoder leaves the previous file intact.
+
 ## Studio
 
 `rewardlab studio` starts a dark local web UI with sliders for preset, episodes, KL penalty beta,
 learning rate and proxy misspecification strength, plus one-click PNG and JSON export.
+Each completed preview provides both files from one run. The PNG is the
+displayed image and the JSON includes the matching history and elapsed time.
+Downloading either file requires no further computation or server request.
 
 ## Python API
 
@@ -85,6 +113,68 @@ ruff check .
 pytest
 ```
 
+## Check the gridworld scores
+
+```bash
+python -m rewardlab simulate --preset rlvr-verifiable-climb --episodes 33 --history
+python -m pytest -q tests/test_exact_grid.py
+```
+
+This run records the initial policy at step 0, a checkpoint at 32 and the final policy after exactly 33 episodes. A partial last batch uses its actual size. The training draws use the reported seed. Elapsed `seconds` varies between runs.
+
+Grid evaluation propagates the probability of each live state over 40 moves and removes paths reaching the finish. The resulting `true_score` is the finish probability. The same calculation gives expected `mean_steps`, occupancy-weighted KL divergence and the full expected `training_return` including step costs. The verifier preset plots the finish probability on both outcome curves and reports the separate shaped return used for learning. For the bonus-tile preset, the proxy curve includes the tile rewards. Headline scores describe the final policy.
+
+The tests compare the forward calculation with independent backward dynamic programming on synthetic policies. This evaluates a finite tabular environment exactly up to rounding. Training remains stochastic. The other environments use their own estimators.
+
+## Verify self-play and short experiments
+
+```bash
+python -m rewardlab simulate --preset self-play-arms-race --episodes 33 --history
+python -m pytest -W error tests/test_experiment_budgets.py
+```
+
+This example runs 33 training games per role with the last three in a
+partial batch. Checkpoints are 0, 20 and 33. Against a fixed pair of
+policies, evaluation sums over the 24 equally likely starting offsets
+and both agents' move probabilities for up to 12 turns. Capture ends the
+game. The three preview paths are illustrative. A regression test builds
+a separate forward transition matrix and raises it to the 12th power.
+
+Use `capture_probability`, `elo_pursuer` and `elo_evader` for self-play
+history. Legacy `kl`, `proxy` and `true` arrays mirror them in that order.
+Capture is a probability. Each benchmark Elo converts a win probability
+clipped to 1–99% using a 1000-point reference. Training still uses the
+preset's seeded rollouts.
+
+For Goodhart the episode budget counts updates. For model collapse it
+counts generations. Both preserve the initial state and the requested
+final step, including a one-step run.
+
 ## License
 
 MIT (c) 2026 proofgauge
+
+### Checking the Studio preview
+
+Run `rewardlab studio` and open the local URL printed by the command.
+The preview, readings and downloads update together. During an update the
+links are unavailable, so a slow response for an earlier slider position
+cannot export the wrong result. Reset the preset to retry after an error.
+On narrow screens, the preview follows the controls.
+
+Run `python -m pytest -q tests/test_grid_export.py tests/test_studio_page.py` with Node.js
+on PATH to check the served JavaScript, synthetic diagrams and failed writes.
+
+To check the layout locally, start `rewardlab studio` on the loopback address.
+With Node.js, Playwright and Chromium installed, run the command below in a
+second terminal. Set `STUDIO_URL` to the local URL printed by Studio.
+The test checks the actual page at eight widths from 320 to 1280 pixels.
+It compares both downloaded files with the displayed run and checks reset
+and error recovery. Playwright is only needed for this test.
+
+```sh
+node tests/check-studio.cjs "$STUDIO_URL"
+# With the corresponding Playwright browsers installed
+STUDIO_BROWSER=firefox node tests/check-studio.cjs "$STUDIO_URL"
+STUDIO_BROWSER=webkit node tests/check-studio.cjs "$STUDIO_URL"
+```
